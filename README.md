@@ -568,6 +568,17 @@ All statements in an `ExecBatch` request are executed in a **single transaction*
 - ✅ Consistent database state
 - ✅ Automatic rollback on error
 
+## Test instances
+
+A test daemon can run next to the normal one. Build it from source, then:
+
+1. Make a folder with copies of the databases, and a file `.life-test-target` in it that contains a token. A token has up to 48 letters, digits and hyphens.
+2. Set `SKYLINEDB_TEST_INSTANCE` to the same token, and start the daemon with the folder's absolute path as its argument.
+
+The daemon then uses its own pipe, `\\.\pipe\SkylineDBd-test-<token>`, and refuses database names that contain a path. It doesn't start if the token is invalid, the path isn't absolute, or the marker file is missing or different. Test instances work only on Windows; elsewhere, the daemon doesn't start with this variable set.
+
+Daemons built without commit `7aae51a` ignore the variable and use the normal pipe. Don't use them for tests.
+
 ## Monitoring
 
 Check daemon logs (stdout) for:
