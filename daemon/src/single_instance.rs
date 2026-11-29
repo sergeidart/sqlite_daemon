@@ -38,10 +38,20 @@ impl SingleInstanceGuard {
     }
     
     #[cfg(windows)]
+    pub fn try_acquire_test(token: &str) -> Result<Self> {
+        Self::try_acquire_named_windows(&format!("Local\\SkylineDBd-test-{}-SingleInstance", token))
+    }
+
+    #[cfg(windows)]
     fn try_acquire_windows() -> Result<Self> {
+        Self::try_acquire_named_windows("Global\\SkylineDBd-v1-SingleInstance")
+    }
+
+    #[cfg(windows)]
+    fn try_acquire_named_windows(name: &str) -> Result<Self> {
         use windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
         
-        let mutex_name = "Global\\SkylineDBd-v1-SingleInstance\0"
+        let mutex_name = format!("{}\0", name)
             .encode_utf16()
             .collect::<Vec<u16>>();
         

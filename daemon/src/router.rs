@@ -36,6 +36,12 @@ impl Router {
             }
         };
 
+        // Isolated tests may never escape the bound fixture directory.
+        if std::env::var_os("SKYLINEDB_TEST_INSTANCE").is_some()
+            && (db_name.is_empty() || db_name.contains('/') || db_name.contains('\\') || db_name.contains(':') || db_name == "..") {
+            return Response::error("Test database name must be a basename");
+        }
+
         // Get or create worker for this database
         let worker = match self.get_or_create_worker(&db_name).await {
             Ok(w) => w,

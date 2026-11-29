@@ -1,3 +1,4 @@
+mod test_endpoint;
 mod protocol;
 mod server;
 mod single_instance;
@@ -31,9 +32,6 @@ async fn main() -> Result<()> {
         "Starting SQLite daemon"
     );
 
-    // Acquire single-instance lock (prevents multiple daemons)
-    let _instance_guard = SingleInstanceGuard::try_acquire()
-        .context("Failed to acquire single-instance lock")?;
 
     // Get database directory from args or use default
     let db_dir = std::env::args()
@@ -44,13 +42,26 @@ async fn main() -> Result<()> {
                 .expect("Failed to get current directory")
         });
 
-    info!(db_dir = %db_dir.display(), "Database directory");
+    let test_instance = std::env::var("SKYLINEDB_TEST_INSTANCE").ok();
+    if let Some(token) = &test_instance { test_endpoint::validate(token, &db_dir)?; }
+    #[cfg(windows)]
+    let pipe_name = test_instance.as_ref().map(|token| format!(r"\\.\pipe\SkylineDBd-test-{}", token)).unwrap_or_else(|| PIPE_NAME.to_owned());
+    #[cfg(unix)]
+    let pipe_name = { if test_instance.is_some() { anyhow::bail!("Test endpoint currently supports Windows only"); } PIPE_NAME.to_owned() };
+    #[cfg(windows)]
+    let _instance_guard = match &test_instance {
+        Some(token) => SingleInstanceGuard::try_acquire_test(token),
+        None => SingleInstanceGuard::try_acquire(),
+    }.context("Failed to acquire single-instance lock")?;
+    #[cfg(unix)]
+    let _instance_guard = SingleInstanceGuard::try_acquire().context("Failed to acquire single-instance lock")?;
+    info!(db_dir = %db_dir.display(), pipe = %pipe_name, "Database directory");
 
     // Create router
     let router = Router::new(db_dir);
 
     // Run IPC server with router
-    let server_result = server::run_server(PIPE_NAME, router).await;
+    let server_result = server::run_server(&pipe_name, router).await;
 
     if let Err(e) = server_result {
         error!(error = %e, "Server error");
