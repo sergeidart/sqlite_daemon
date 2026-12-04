@@ -1,6 +1,6 @@
 use crate::protocol::{Request, Response, Statement, TransactionMode};
 use anyhow::{bail, Context, Result};
-use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
+use sqlx::{SqlitePool, sqlite::{SqliteConnectOptions, SqlitePoolOptions}};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -8,6 +8,8 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, info, warn};
 
 const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60); // 5 minutes
+/// How long after a write its WAL pages wait to go back into the database file.
+const CHECKPOINT_DELAY: Duration = Duration::from_millis(40);
 pub enum WorkerCommand {
     Request {
         req: Request,
@@ -46,16 +48,38 @@ pub async fn worker_loop(
             return;
         }
     }
+    // When the WAL goes back into the database file: CHECKPOINT_DELAY after
+    // the first write since the last time, so that writes in a row share it.
+    let mut checkpoint_due: Option<Instant> = None;
     loop {
         let time_until_timeout = WORKER_IDLE_TIMEOUT.saturating_sub(state.last_activity.elapsed());
+        let checkpoint_wait = checkpoint_due.map(|when| when.saturating_duration_since(Instant::now()));
         tokio::select! {
             biased;
+            _ = tokio::time::sleep(checkpoint_wait.unwrap_or_default()), if checkpoint_due.is_some() => {
+                checkpoint_due = None;
+                if let DatabaseState::Open(pool) = &state.db_state {
+                    if let Err(e) = checkpoint_wal_passive(pool).await {
+                        debug!(error = %e, "Passive WAL checkpoint failed (non-critical)");
+                    }
+                }
+            }
             maybe_cmd = rx.recv() => {
                 match maybe_cmd {
                     Some(WorkerCommand::Request { req, reply }) => {
                         state.last_activity = Instant::now();
+                        let is_write = matches!(req, Request::ExecBatch { .. });
                         let resp = handle_request(req, &mut state).await;
+                        let wrote = is_write && matches!(resp, Response::Ok { .. });
                         let _ = reply.send(resp);
+                        // The commit is on disk (synchronous=FULL) before the
+                        // answer. Its pages go back into the database file a
+                        // little later, once for writes that come in a row.
+                        if wrote {
+                            checkpoint_due.get_or_insert_with(|| Instant::now() + CHECKPOINT_DELAY);
+                        } else if !matches!(state.db_state, DatabaseState::Open(_)) {
+                            checkpoint_due = None;
+                        }
                     }
                     None => {
                         info!(db = %db_name, "Command channel closed, shutting down worker");
@@ -84,9 +108,14 @@ async fn init_database(db_path: &PathBuf) -> Result<SqlitePool> {
     let options = SqliteConnectOptions::from_str(&db_url)?
         .create_if_missing(true)
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+        // A commit is on disk before its answer, although the checkpoint
+        // that would sync it comes later.
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Full)
         .busy_timeout(std::time::Duration::from_secs(5));
-    let pool = SqlitePool::connect_with(options)
+    // A database worker serves one request at a time, including its checkpoint.
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
         .await
         .context("Failed to connect to database")?;
     sqlx::query("PRAGMA wal_autocheckpoint=1000")
@@ -242,6 +271,7 @@ async fn handle_close_database(state: &mut WorkerState) -> Response {
             // Final checkpoint before closing
             if let Err(e) = checkpoint_wal(pool).await {
                 warn!(db = %state.db_name, error = %e, "Failed final checkpoint before close");
+                return Response::error(format!("Failed to checkpoint WAL: {}", e));
             }
             
             pool.close().await;
@@ -301,8 +331,22 @@ async fn execute_atomic_batch(stmts: Vec<Statement>, pool: &SqlitePool) -> Respo
         }
     };
 
-    // Execute all statements
-    let total_rows = match execute_statements_in_tx(&stmts, &mut tx).await {
+    // Execute all statements on the transaction's connection, in one go
+    // (statements.rs). Nothing is written yet if this connection can't be had.
+    let executed = {
+        let mut handle = match tx.lock_handle().await {
+            Ok(handle) => handle,
+            Err(e) => {
+                error!(error = %e, "Failed to lock the connection");
+                return Response::error_with_code(e.to_string(), "TX_BEGIN_FAILED");
+            }
+        };
+        let db = handle.as_raw_handle();
+        // SAFETY: while `handle` exists, sqlx's own thread doesn't use the
+        // connection.
+        tokio::task::block_in_place(|| unsafe { crate::statements::run(db, &stmts) })
+    };
+    let total_rows = match executed {
         Ok(rows) => rows,
         Err((i, e)) => {
             error!(error = %e, statement_index = i, sql = %stmts[i].sql, "Statement execution failed");
@@ -333,11 +377,7 @@ async fn execute_atomic_batch(stmts: Vec<Statement>, pool: &SqlitePool) -> Respo
         "Executed atomic batch"
     );
 
-    // Passive checkpoint after write (non-blocking, won't fail the write)
-    if let Err(e) = checkpoint_wal_passive(pool).await {
-        debug!(error = %e, "Passive WAL checkpoint failed (non-critical)");
-    }
-
+    // The worker checkpoints after the answer.
     Response::ok_exec(rev, total_rows)
 }
 
@@ -362,11 +402,7 @@ async fn execute_separate_batch(stmts: Vec<Statement>, pool: &SqlitePool) -> Res
         }
     };
 
-    // Passive checkpoint after write (non-blocking, won't fail the write)
-    if let Err(e) = checkpoint_wal_passive(pool).await {
-        debug!(error = %e, "Passive WAL checkpoint failed (non-critical)");
-    }
-
+    // The worker checkpoints after the answer.
     Response::ok_exec(rev, total_rows)
 }
 
@@ -443,9 +479,22 @@ async fn bump_revision_in_tx(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Re
 }
 
 async fn checkpoint_wal(pool: &SqlitePool) -> Result<()> {
-    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-        .execute(pool)
-        .await?;
+    let mut conn = pool.acquire().await?;
+    let timeout: i64 = sqlx::query_scalar("PRAGMA busy_timeout").fetch_one(&mut *conn).await?;
+    // Maintenance must report an active reader promptly. Restore the writer's
+    // configured timeout even if SQLite returns an error from the checkpoint.
+    sqlx::query("PRAGMA busy_timeout=0").execute(&mut *conn).await?;
+    let result = sqlx::query_as::<_, (i64, i64, i64)>("PRAGMA wal_checkpoint(TRUNCATE)")
+        .fetch_one(&mut *conn)
+        .await;
+    if let Err(error) = sqlx::query(&format!("PRAGMA busy_timeout={timeout}")).execute(&mut *conn).await {
+        conn.close_on_drop();
+        return Err(error.into());
+    }
+    let (busy, frames, saved) = result?;
+    if busy != 0 || saved < frames {
+        bail!("WAL checkpoint busy ({saved} of {frames} frames copied). Retry after active readers and writers finish.");
+    }
     Ok(())
 }
 
@@ -454,27 +503,6 @@ async fn checkpoint_wal_passive(pool: &SqlitePool) -> Result<()> {
         .execute(pool)
         .await?;
     Ok(())
-}
-
-async fn execute_statements_in_tx(
-    stmts: &[Statement],
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-) -> Result<u64, (usize, sqlx::Error)> {
-    let mut total_rows = 0u64;
-    
-    for (i, stmt) in stmts.iter().enumerate() {
-        let mut query = sqlx::query(&stmt.sql);
-        for param in &stmt.params {
-            query = bind_param(query, param);
-        }
-        
-        match query.execute(&mut **tx).await {
-            Ok(result) => total_rows += result.rows_affected(),
-            Err(e) => return Err((i, e)),
-        }
-    }
-    
-    Ok(total_rows)
 }
 
 async fn execute_statements_in_pool(

@@ -54,7 +54,11 @@ PS> .\skylinedb-cli.exe shutdown
 - ✅ Worker daemons spawned on-demand for each database
 - ✅ Each database gets independent WAL files: `db.db-wal`, `db.db-shm`
 - ✅ Workers auto-shutdown after 5 minutes of inactivity
+- The daemon's async runtime uses 4 worker threads, never all cores
 - ✅ Router stays alive longer (30 minutes) to quickly spawn workers
+- ✅ An atomic batch runs on its transaction's connection and reuses prepared statements within the batch. The daemon trims surrounding Unicode whitespace and executes every statement in each SQL string. An anonymous `?` consumes the next argument. Numbered placeholders select an argument by index, including sqlx's `$1label` form. A missing argument binds as NULL.
+- ✅ A successful write syncs its commit to the WAL before the reply. The first write in a group schedules a passive checkpoint for 40 ms later, and later writes share that checkpoint. The same database worker performs it after finishing its current request. Normal SQLite readers see new commits as soon as they open a new read transaction. A copy of the database file alone can miss commits until that checkpoint, or while a reader holds an older snapshot: checkpoint it before copying (see Maintenance).
+- Each database worker uses one SQLite connection for its requests and checkpoints. Concurrent clients of that database already share the worker's request queue.
 
 ### 2. Work with databases
 
@@ -138,6 +142,7 @@ Copy-Item -Force galaxy-new.db galaxy.db
 
 **Key Points:**
 - ✅ `prepare-for-maintenance` checkpoints WAL → only `.db` file needs syncing
+- If a reader or writer prevents a full checkpoint, preparation and close return an error and keep the database open. Retry after that connection finishes before copying the database file.
 - ✅ `close-database` releases all file locks → safe for file replacement
 - ✅ `reopen-database` reopens the new file → operations resume
 - ✅ **Other databases keep working** during maintenance
@@ -536,9 +541,8 @@ The daemon uses optimized, production-ready settings:
   - Crash-safe with better performance
   - Readers never block writers, writers never block readers
   
-- `PRAGMA synchronous=NORMAL` - Fast writes while maintaining crash safety
-  - Guarantees database integrity after OS crash
-  - Better performance than `FULL` mode
+- `PRAGMA synchronous=FULL` syncs the WAL at commit.
+  - The daemon acknowledges a write after SQLite finishes the commit, so an acknowledged write survives a power cut although its checkpoint comes later.
   
 - `PRAGMA busy_timeout=5000` - 5 second retry on locks
   

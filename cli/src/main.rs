@@ -10,7 +10,7 @@ const PIPE_NAME: &str = r"\\.\pipe\SkylineDBd-v1";
 const PIPE_NAME: &str = "/tmp/skylinedb-v1.sock";
 
 #[derive(Parser)]
-#[command(name = "skylinedb-cli")]
+#[command(name = "skylinedb-cli", version)]
 #[command(about = "SQLite daemon CLI", long_about = None)]
 struct Cli {
     #[command(subcommand)]

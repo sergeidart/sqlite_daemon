@@ -164,16 +164,20 @@ mod tests {
     
     #[test]
     fn test_single_instance() {
+        #[cfg(windows)]
+        let acquire = || SingleInstanceGuard::try_acquire_test(&format!("unit-{}", std::process::id()));
+        #[cfg(unix)]
+        let acquire = SingleInstanceGuard::try_acquire;
         // First instance should succeed
-        let _guard1 = SingleInstanceGuard::try_acquire().expect("First instance should succeed");
+        let _guard1 = acquire().expect("First instance should succeed");
         
         // Second instance should fail
-        let result = SingleInstanceGuard::try_acquire();
+        let result = acquire();
         assert!(result.is_err(), "Second instance should fail");
         assert!(result.unwrap_err().to_string().contains("already running"));
         
         // After dropping first guard, second should succeed
         drop(_guard1);
-        let _guard2 = SingleInstanceGuard::try_acquire().expect("Should succeed after first dropped");
+        let _guard2 = acquire().expect("Should succeed after first dropped");
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "skylinedb-daemon"
-version = "1.0.0"
+version = "1.3.0"
 edition = "2021"
 
 [[example]]
@@ -19,6 +19,9 @@ tracing-subscriber = { workspace = true }
 time = { workspace = true }
 interprocess = { version = "2.2", features = ["tokio"] }
 bytes = "1.7"
+atoi = "2"
+# The SQLite of sqlx: an atomic batch runs on the transaction's own connection.
+libsqlite3-sys = { version = "0.30.1", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [

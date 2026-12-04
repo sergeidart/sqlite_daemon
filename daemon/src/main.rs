@@ -2,6 +2,7 @@ mod test_endpoint;
 mod protocol;
 mod server;
 mod single_instance;
+mod statements;
 mod worker;
 mod router;
 
@@ -18,7 +19,8 @@ const PIPE_NAME: &str = r"\\.\pipe\SkylineDBd-v1";
 #[cfg(unix)]
 const PIPE_NAME: &str = "/tmp/skylinedb-v1.sock";
 
-#[tokio::main]
+// Work is spread over at most 4 threads, never all cores.
+#[tokio::main(worker_threads = 4)]
 async fn main() -> Result<()> {
     // Initialize logging
     tracing_subscriber::registry()
