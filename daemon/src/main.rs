@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use router::Router;
 use single_instance::SingleInstanceGuard;
 use std::path::PathBuf;
-use tracing::{error, info};
+use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 #[cfg(windows)]
@@ -63,11 +63,7 @@ async fn main() -> Result<()> {
     let router = Router::new(db_dir);
 
     // Run IPC server with router
-    let server_result = server::run_server(&pipe_name, router).await;
-
-    if let Err(e) = server_result {
-        error!(error = %e, "Server error");
-    }
+    server::run_server(&pipe_name, router).await?;
 
     info!("Daemon shutdown complete");
 

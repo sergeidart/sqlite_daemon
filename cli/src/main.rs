@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -129,6 +129,9 @@ enum ResponseData {
         reopened: bool,
         rev: i64,
     },
+    Shutdown {
+        drained: bool,
+    },
 }
 
 #[tokio::main]
@@ -254,16 +257,22 @@ async fn main() -> Result<()> {
         }
 
         Commands::Shutdown => {
-            // Shutdown response is just empty OK, ignore parsing error
-            match send_request(Request::Shutdown).await {
-                Ok(_) | Err(_) => {
-                    println!("✓ Daemon shutdown requested");
-                }
-            }
+            confirm_shutdown(send_request(Request::Shutdown).await?)?;
+            println!("✓ Daemon drained its work and confirmed shutdown");
         }
     }
 
     Ok(())
+}
+
+fn confirm_shutdown(response: Response) -> Result<()> {
+    match response {
+        Response::Ok {
+            data: ResponseData::Shutdown { drained: true },
+        } => Ok(()),
+        Response::Error { message } => bail!("Daemon shutdown failed: {message}"),
+        _ => bail!("The daemon did not confirm that its work drained"),
+    }
 }
 
 #[cfg(windows)]
@@ -330,4 +339,22 @@ async fn send_request(request: Request) -> Result<Response> {
     let response: Response = serde_json::from_slice(&response_buf)?;
 
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_requires_a_drained_response() {
+        assert!(serde_json::from_str::<Response>(r#"{"status":"ok"}"#).is_err());
+
+        let failure: Response =
+            serde_json::from_str(r#"{"status":"error","message":"drain failed"}"#).unwrap();
+        assert!(confirm_shutdown(failure).is_err());
+
+        let drained: Response =
+            serde_json::from_str(r#"{"status":"ok","drained":true}"#).unwrap();
+        assert!(confirm_shutdown(drained).is_ok());
+    }
 }

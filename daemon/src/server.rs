@@ -1,256 +1,205 @@
-use crate::router::Router;
 use crate::protocol::{Request, Response};
-use anyhow::Result;
-use bytes::{Buf, BytesMut};
+use crate::router::Router;
+use anyhow::{bail, Result};
+use std::future::Future;
+use std::io::ErrorKind;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::windows::named_pipe::{ServerOptions, NamedPipeServer};
-use tracing::{debug, error, info, warn};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::watch;
+use tokio::task::{JoinError, JoinSet};
+use tokio::time::timeout;
+use tracing::{debug, info, warn};
 
-const MAX_MESSAGE_SIZE: usize = 10 * 1024 * 1024; // 10 MB
+const MAX_MESSAGE_SIZE: usize = 10 * 1024 * 1024;
+const SHUTDOWN_IO_GRACE: Duration = Duration::from_secs(2);
 
 #[cfg(windows)]
 pub async fn run_server(pipe_name: &str, router: Router) -> Result<()> {
-    info!(pipe_name = %pipe_name, "IPC server listening");
+    use tokio::net::windows::named_pipe::ServerOptions;
 
-    let router = Arc::new(router);
-
-    loop {
-        // Create a new pipe instance for each connection
-        let server = ServerOptions::new()
-            .first_pipe_instance(false)  // Allow multiple instances
+    info!(pipe_name, "IPC server listening");
+    serve(router, || async {
+        let pipe = ServerOptions::new()
+            .first_pipe_instance(false)
             .create(pipe_name)?;
-        
-        // Wait for a client to connect
-        server.connect().await?;
-        
-        debug!("Client connected");
-        
-        // Handle this connection in a separate task
-        let router = Arc::clone(&router);
-        tokio::spawn(async move {
-            if let Err(e) = handle_connection(server, router).await {
-                debug!(error = %e, "Connection handler error");
-            }
-        });
-    }
+        pipe.connect().await?;
+        Ok(pipe)
+    })
+    .await
 }
 
 #[cfg(unix)]
 pub async fn run_server(pipe_name: &str, router: Router) -> Result<()> {
     use tokio::net::UnixListener;
-    
-    // Remove existing socket if any
+
     let _ = std::fs::remove_file(pipe_name);
-    
-    let listener = UnixListener::bind(pipe_name)?;
-    info!(pipe_name = %pipe_name, "IPC server listening");
+    let listener = Arc::new(UnixListener::bind(pipe_name)?);
+    info!(pipe_name, "IPC server listening");
+    let result = serve(router, move || {
+        let listener = listener.clone();
+        async move { Ok(listener.accept().await?.0) }
+    })
+    .await;
+    let _ = std::fs::remove_file(pipe_name);
+    result
+}
 
+async fn serve<S, F>(router: Router, mut accept: impl FnMut() -> F) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: Future<Output = Result<S>>,
+{
     let router = Arc::new(router);
+    let (stopping, mut stop) = watch::channel(false);
+    let mut clients = JoinSet::new();
+    let mut requester = None;
 
-    loop {
-        match listener.accept().await {
-            Ok((stream, _addr)) => {
-                let router = Arc::clone(&router);
-                tokio::spawn(async move {
-                    if let Err(e) = handle_connection_unix(stream, router).await {
-                        debug!(error = %e, "Connection handler error");
-                    }
-                });
-            }
-            Err(e) => {
-                error!(error = %e, "Failed to accept connection");
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-async fn handle_connection(
-    mut stream: NamedPipeServer,
-    router: Arc<Router>,
-) -> Result<()> {
-    debug!("Client connected");
-
-    let mut read_buf = BytesMut::with_capacity(4096);
-
-    loop {
-        // Read length prefix (4 bytes)
-        while read_buf.len() < 4 {
-            let n = stream.read_buf(&mut read_buf).await?;
-            if n == 0 {
-                if read_buf.is_empty() {
-                    debug!("Client disconnected");
-                    return Ok(());
-                } else {
-                    warn!("Client disconnected mid-message");
-                    return Ok(());
+    let listener_result = loop {
+        tokio::select! {
+            biased;
+            _ = wait_until_stopping(&mut stop) => break Ok(()),
+            Some(done) = clients.join_next(), if !clients.is_empty() => {
+                if let Some(stream) = shutdown_requester(done) {
+                    requester = Some(stream);
+                    break Ok(());
                 }
             }
-        }
-
-        // Parse length
-        let length = (&read_buf[..4]).get_u32_le() as usize;
-
-        if length > MAX_MESSAGE_SIZE {
-            error!(length = length, "Message too large");
-            return Ok(()); // Close connection
-        }
-
-        // Read full message
-        while read_buf.len() < 4 + length {
-            let n = stream.read_buf(&mut read_buf).await?;
-            if n == 0 {
-                warn!("Client disconnected while sending message");
-                return Ok(());
-            }
-        }
-
-        // Extract message
-        read_buf.advance(4); // Skip length prefix
-        let message_bytes = read_buf.split_to(length);
-
-        // Parse request
-        let request: Request = match serde_json::from_slice(&message_bytes) {
-            Ok(req) => req,
-            Err(e) => {
-                error!(error = %e, "Failed to parse request");
-                let response = Response::error(format!("Invalid request: {}", e));
-                write_response(&mut stream, &response).await?;
-                continue;
-            }
-        };
-
-        debug!(request = ?request, "Received request");
-
-        // Check if this is a shutdown request
-        let is_shutdown = matches!(request, Request::Shutdown);
-
-        // Route request to appropriate worker
-        let response = router.route_request(request).await;
-
-        // Send response
-        write_response(&mut stream, &response).await?;
-
-        // If shutdown requested, close connection
-        if is_shutdown {
-            debug!("Shutdown acknowledged, closing connection");
-            return Ok(());
-        }
-    }
-}
-
-#[cfg(unix)]
-async fn handle_connection_unix(
-    mut stream: tokio::net::UnixStream,
-    router: Arc<Router>,
-) -> Result<()> {
-    debug!("Client connected");
-
-    let mut read_buf = BytesMut::with_capacity(4096);
-
-    loop {
-        // Read length prefix (4 bytes)
-        while read_buf.len() < 4 {
-            let n = stream.read_buf(&mut read_buf).await?;
-            if n == 0 {
-                if read_buf.is_empty() {
-                    debug!("Client disconnected");
-                    return Ok(());
-                } else {
-                    warn!("Client disconnected mid-message");
-                    return Ok(());
+            connected = accept() => match connected {
+                Ok(stream) => {
+                    clients.spawn(handle_connection(stream, router.clone(), stopping.clone()));
                 }
+                Err(error) => break Err(error),
             }
         }
+    };
 
-        // Parse length
-        let length = (&read_buf[..4]).get_u32_le() as usize;
-
-        if length > MAX_MESSAGE_SIZE {
-            error!(length = length, "Message too large");
-            return Ok(()); // Close connection
+    // Cancel the outstanding accept and idle frame readers. Handlers that
+    // already admitted a request finish it while their worker still exists.
+    drop(accept);
+    stopping.send_replace(true);
+    while let Some(done) = clients.join_next().await {
+        if let Some(stream) = shutdown_requester(done) {
+            requester = Some(stream);
         }
+    }
 
-        // Read full message
-        while read_buf.len() < 4 + length {
-            let n = stream.read_buf(&mut read_buf).await?;
-            if n == 0 {
-                warn!("Client disconnected while sending message");
-                return Ok(());
-            }
-        }
-
-        // Extract message
-        read_buf.advance(4); // Skip length prefix
-        let message_bytes = read_buf.split_to(length);
-
-        // Parse request
-        let request: Request = match serde_json::from_slice(&message_bytes) {
-            Ok(req) => req,
-            Err(e) => {
-                error!(error = %e, "Failed to parse request");
-                let response = Response::error(format!("Invalid request: {}", e));
-                write_response_unix(&mut stream, &response).await?;
-                continue;
-            }
+    let drained = router.drain().await;
+    if let Some(mut stream) = requester {
+        let response = match &drained {
+            Ok(()) => Response::ok_shutdown(),
+            Err(error) => Response::error(format!("Failed to drain database workers: {error}")),
         };
+        let sent = timeout(SHUTDOWN_IO_GRACE, async {
+            write_response(&mut stream, &response).await?;
+            // Keep the pipe open while the client reads the acknowledgment.
+            let _ = stream.read_u8().await;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+        if !matches!(sent, Ok(Ok(()))) {
+            debug!("Shutdown reply connection did not complete");
+        }
+    }
 
-        debug!(request = ?request, "Received request");
+    listener_result?;
+    drained
+}
 
-        // Check if this is a shutdown request
-        let is_shutdown = matches!(request, Request::Shutdown);
-
-        // Route request to appropriate worker
-        let response = router.route_request(request).await;
-
-        // Send response
-        write_response_unix(&mut stream, &response).await?;
-
-        // If shutdown requested, close connection
-        if is_shutdown {
-            debug!("Shutdown acknowledged, closing connection");
-            return Ok(());
+fn shutdown_requester<S>(done: Result<Result<Option<S>>, JoinError>) -> Option<S> {
+    match done {
+        Ok(Ok(requester)) => requester,
+        Ok(Err(error)) => {
+            debug!(%error, "Connection handler error");
+            None
+        }
+        Err(error) => {
+            warn!(%error, "Connection task failed");
+            None
         }
     }
 }
 
-#[cfg(windows)]
-async fn write_response(stream: &mut NamedPipeServer, response: &Response) -> Result<()> {
-    let json = serde_json::to_vec(response)?;
-    
-    if json.len() > MAX_MESSAGE_SIZE {
-        error!("Response too large");
-        return Ok(()); // Just close connection
+async fn handle_connection<S>(
+    mut stream: S,
+    router: Arc<Router>,
+    stopping: watch::Sender<bool>,
+) -> Result<Option<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut stop = stopping.subscribe();
+    loop {
+        let frame = tokio::select! {
+            biased;
+            // A client that has sent nothing or only part of a frame never
+            // keeps shutdown waiting for more input.
+            _ = wait_until_stopping(&mut stop) => return Ok(None),
+            frame = read_frame(&mut stream) => frame?,
+        };
+        let Some(frame) = frame else { return Ok(None) };
+        if *stop.borrow() {
+            return Ok(None);
+        }
+
+        let response = match serde_json::from_slice(&frame) {
+            Ok(Request::Shutdown) => {
+                if stopping.send_if_modified(|value| !std::mem::replace(value, true)) {
+                    info!("Shutdown accepted; draining admitted requests");
+                    return Ok(Some(stream));
+                }
+                return Ok(None);
+            }
+            Ok(request) => {
+                debug!(?request, "Received request");
+                router.route_request(request).await
+            }
+            Err(error) => Response::error(format!("Invalid request: {error}")),
+        };
+        let mut send = std::pin::pin!(write_response(&mut stream, &response));
+        tokio::select! {
+            result = &mut send => result?,
+            _ = wait_until_stopping(&mut stop) => {
+                // Keep polling the same write, including any bytes already
+                // sent. A client that stops reading cannot prevent exit.
+                timeout(SHUTDOWN_IO_GRACE, &mut send).await??;
+            }
+        }
     }
-
-    // Write length prefix
-    let length = json.len() as u32;
-    stream.write_all(&length.to_le_bytes()).await?;
-
-    // Write message
-    stream.write_all(&json).await?;
-    stream.flush().await?;
-
-    Ok(())
 }
 
-#[cfg(unix)]
-async fn write_response_unix(stream: &mut tokio::net::UnixStream, response: &Response) -> Result<()> {
-    let json = serde_json::to_vec(response)?;
-    
-    if json.len() > MAX_MESSAGE_SIZE {
-        error!("Response too large");
-        return Ok(()); // Just close connection
+async fn wait_until_stopping(stop: &mut watch::Receiver<bool>) {
+    let _ = stop.wait_for(|stopping| *stopping).await;
+}
+
+async fn read_frame<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Option<Vec<u8>>> {
+    let length = match stream.read_u32_le().await {
+        Ok(length) => length as usize,
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if length > MAX_MESSAGE_SIZE {
+        bail!("Message too large: {length}");
     }
+    let mut frame = vec![0; length];
+    stream.read_exact(&mut frame).await?;
+    Ok(Some(frame))
+}
 
-    // Write length prefix
-    let length = json.len() as u32;
-    stream.write_all(&length.to_le_bytes()).await?;
-
-    // Write message
+async fn write_response<S: AsyncWrite + Unpin>(stream: &mut S, response: &Response) -> Result<()> {
+    let json = serde_json::to_vec(response)?;
+    if json.len() > MAX_MESSAGE_SIZE {
+        bail!("Response too large");
+    }
+    stream.write_u32_le(json.len() as u32).await?;
     stream.write_all(&json).await?;
     stream.flush().await?;
-
     Ok(())
 }

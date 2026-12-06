@@ -5,10 +5,12 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::task::JoinHandle;
 use tracing::{error, info};
 
 struct WorkerHandle {
     sender: mpsc::Sender<WorkerCommand>,
+    task: JoinHandle<()>,
 }
 
 pub struct Router {
@@ -27,13 +29,7 @@ impl Router {
     pub async fn route_request(&self, req: Request) -> Response {
         let db_name = match Self::extract_db_name(&req) {
             Some(name) => name,
-            None => {
-                // Shutdown request doesn't need DB name
-                if matches!(req, Request::Shutdown) {
-                    return Response::ok_shutdown();
-                }
-                return Response::error("Missing database name in request");
-            }
+            None => return Response::error("Shutdown is handled by the server"),
         };
 
         // Isolated tests may never escape the bound fixture directory.
@@ -61,7 +57,7 @@ impl Router {
         if let Err(e) = worker.send(cmd).await {
             error!(db = %db_name, error = %e, "Failed to send to worker");
             // Worker might have died, remove it
-            self.remove_worker(&db_name).await;
+            self.remove_worker(&db_name, &worker).await;
             return Response::error("Worker communication failed");
         }
 
@@ -69,7 +65,7 @@ impl Router {
             Ok(response) => response,
             Err(_) => {
                 error!(db = %db_name, "Worker reply channel closed");
-                self.remove_worker(&db_name).await;
+                self.remove_worker(&db_name, &worker).await;
                 Response::error("Worker communication failed")
             }
         }
@@ -101,17 +97,23 @@ impl Router {
         let workers_clone = Arc::clone(&self.workers);
         let db_path_clone = db_path.clone();
         
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             worker_loop(worker_rx, db_path_clone, db_name_clone.clone()).await;
             
             // Worker terminated, remove from map
             info!(db = %db_name_clone, "Worker terminated, removing from router");
             let mut workers = workers_clone.write().await;
-            workers.remove(&db_name_clone);
+            if workers
+                .get(&db_name_clone)
+                .is_some_and(|worker| worker.sender.is_closed())
+            {
+                workers.remove(&db_name_clone);
+            }
         });
 
         let handle = WorkerHandle {
             sender: worker_tx.clone(),
+            task,
         };
 
         workers.insert(db_name.to_string(), handle);
@@ -119,10 +121,37 @@ impl Router {
         Ok(worker_tx)
     }
 
-    async fn remove_worker(&self, db_name: &str) {
+    async fn remove_worker(&self, db_name: &str, sender: &mpsc::Sender<WorkerCommand>) {
         let mut workers = self.workers.write().await;
-        if workers.remove(db_name).is_some() {
+        if workers
+            .get(db_name)
+            .is_some_and(|worker| worker.sender.same_channel(sender))
+        {
+            workers.remove(db_name);
             info!(db = %db_name, "Worker removed from router");
+        }
+    }
+
+    /// No clients can route new requests once the server reaches this point.
+    /// Drop every sender before waiting so the workers can close concurrently.
+    pub async fn drain(&self) -> Result<()> {
+        let active = std::mem::take(&mut *self.workers.write().await);
+        let tasks: Vec<_> = active
+            .into_values()
+            .map(|WorkerHandle { sender, task }| {
+                drop(sender);
+                task
+            })
+            .collect();
+        let mut failed = None;
+        for task in tasks {
+            if let Err(error) = task.await {
+                failed.get_or_insert(error);
+            }
+        }
+        match failed {
+            Some(error) => Err(error.into()),
+            None => Ok(()),
         }
     }
 

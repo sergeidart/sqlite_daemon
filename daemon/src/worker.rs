@@ -101,6 +101,9 @@ pub async fn worker_loop(
         }
     }
 
+    if let DatabaseState::Open(pool) = state.db_state {
+        pool.close().await;
+    }
     info!(db = %db_name, "Worker stopped");
 }
 async fn init_database(db_path: &PathBuf) -> Result<SqlitePool> {
@@ -160,10 +163,7 @@ async fn handle_request(req: Request, state: &mut WorkerState) -> Response {
         Request::PrepareForMaintenance { db: _ } => handle_prepare_maintenance(state).await,
         Request::CloseDatabase { db: _ } => handle_close_database(state).await,
         Request::ReopenDatabase { db: _ } => handle_reopen_database(state).await,
-        Request::Shutdown => {
-            info!("Shutdown requested");
-            Response::ok_shutdown()
-        }
+        Request::Shutdown => Response::error("Shutdown is handled by the server"),
     }
 }
 

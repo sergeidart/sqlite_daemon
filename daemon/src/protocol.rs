@@ -39,7 +39,7 @@ pub enum Request {
         db: String,
     },
     
-    /// Graceful shutdown (for testing)
+    /// Stop admission, drain requests and close the daemon.
     Shutdown,
 }
 
@@ -106,7 +106,9 @@ pub enum ResponseData {
         reopened: bool,
         rev: i64,
     },
-    Shutdown,
+    Shutdown {
+        drained: bool,
+    },
 }
 
 impl Response {
@@ -128,7 +130,7 @@ impl Response {
 
     pub fn ok_shutdown() -> Self {
         Response::Ok {
-            data: ResponseData::Shutdown,
+            data: ResponseData::Shutdown { drained: true },
         }
     }
 

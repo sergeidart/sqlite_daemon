@@ -271,9 +271,18 @@ See `daemon/src/protocol.rs` for full types.
 
 **Using CLI (recommended):**
 ```powershell
-# Graceful shutdown - closes all databases and stops daemon
+# Graceful shutdown with daemon 1.3.1 or newer
 .\target\release\skylinedb-cli.exe shutdown
 ```
+
+The daemon stops admitting requests, finishes admitted work, and closes its
+database pools before returning a drained acknowledgment. Idle or incomplete
+client frames do not keep it running. Verify the daemon process exits before
+replacing the executable.
+
+A running 1.3.0 daemon only acknowledges the request and closes that client
+connection. The new CLI reports that reply as unconfirmed. Replacing the CLI
+or preparing a new daemon executable does not stop the old process.
 
 **Forceful shutdown (if needed):**
 ```powershell
@@ -284,12 +293,12 @@ Stop-Process -Name skylinedb-daemon -Force
 ```
 
 **What happens during shutdown:**
-- ✅ All active database workers are notified
-- ✅ In-flight operations complete gracefully
-- ✅ All database connections close properly
-- ✅ WAL files are checkpointed
-- ✅ File locks are released
-- ✅ Named pipe is closed
+- The listener closes and all admitted operations drain.
+- Database workers finish before returning the shutdown acknowledgment.
+- Database pools close explicitly.
+- Committed WAL writes remain durable, including when another process holds a reader.
+- The daemon releases its database handles.
+- The daemon closes the shutdown connection and exits.
 
 **When to restart:**
 - After forceful shutdown (to ensure clean state)
