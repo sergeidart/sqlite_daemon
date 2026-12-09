@@ -14,21 +14,6 @@ use tracing::{debug, info, warn};
 const MAX_MESSAGE_SIZE: usize = 10 * 1024 * 1024;
 const SHUTDOWN_IO_GRACE: Duration = Duration::from_secs(2);
 
-#[cfg(windows)]
-pub async fn run_server(pipe_name: &str, router: Router) -> Result<()> {
-    use tokio::net::windows::named_pipe::ServerOptions;
-
-    info!(pipe_name, "IPC server listening");
-    serve(router, || async {
-        let pipe = ServerOptions::new()
-            .first_pipe_instance(false)
-            .create(pipe_name)?;
-        pipe.connect().await?;
-        Ok(pipe)
-    })
-    .await
-}
-
 #[cfg(unix)]
 pub async fn run_server(pipe_name: &str, router: Router) -> Result<()> {
     use tokio::net::UnixListener;

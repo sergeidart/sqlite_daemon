@@ -38,6 +38,7 @@ impl Fixture {
             .env("SKYLINEDB_TEST_INSTANCE", &instance)
             .env("RUST_LOG", "skylinedb_daemon=debug")
             .creation_flags(CREATE_NO_WINDOW.0)
+            .kill_on_drop(true)
             .stdout(Stdio::piped())
             .spawn()?;
         let log = BufReader::new(daemon.stdout.take().context("Missing daemon log")?).lines();
@@ -139,6 +140,19 @@ async fn shutdown_exits_even_with_a_partly_written_frame() -> Result<()> {
     fixture.exit().await?;
     let closed = timeout(Duration::from_secs(1), idle.read_u8()).await?;
     assert!(closed.is_err());
+    fixture.cleanup()
+}
+
+#[tokio::test]
+async fn shutdown_exits_when_the_requester_leaves_its_reply_unread() -> Result<()> {
+    let mut fixture = Fixture::start().await?;
+    let mut client = fixture.connect().await?;
+    send(&mut client, json!({"type": "Shutdown"})).await?;
+    fixture
+        .until_log("Shutdown accepted; draining admitted requests")
+        .await?;
+    fixture.exit().await?;
+    drop(client);
     fixture.cleanup()
 }
 

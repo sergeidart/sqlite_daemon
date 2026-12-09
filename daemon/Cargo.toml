@@ -1,11 +1,15 @@
 [package]
 name = "skylinedb-daemon"
-version = "1.3.1"
+version = "1.3.2"
 edition = "2021"
 
 [[example]]
 name = "read_example"
 path = "../examples/read_example.rs"
+
+[[example]]
+name = "pipe_test"
+path = "../examples/pipe_test.rs"
 
 [dependencies]
 tokio = { workspace = true }
@@ -28,6 +32,11 @@ windows = { version = "0.58", features = [
     "Win32_System_Threading",
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_Pipes",
+    "Win32_System_IO",
+    "Win32_Storage_FileSystem",
 ] }
 
 [target.'cfg(unix)'.dependencies]

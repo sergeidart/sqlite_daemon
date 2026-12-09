@@ -1,6 +1,12 @@
+mod faults;
 mod test_endpoint;
 mod protocol;
+#[cfg(unix)]
 mod server;
+#[cfg(windows)]
+mod pipes;
+#[cfg(windows)]
+mod win_pipe;
 mod single_instance;
 mod statements;
 mod worker;
@@ -10,8 +16,8 @@ use anyhow::{Context, Result};
 use router::Router;
 use single_instance::SingleInstanceGuard;
 use std::path::PathBuf;
-use tracing::info;
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+use tracing::{error, info};
+use tracing_subscriber::{filter::LevelFilter, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer};
 
 #[cfg(windows)]
 const PIPE_NAME: &str = r"\\.\pipe\SkylineDBd-v1";
@@ -22,19 +28,6 @@ const PIPE_NAME: &str = "/tmp/skylinedb-v1.sock";
 // Work is spread over at most 4 threads, never all cores.
 #[tokio::main(worker_threads = 4)]
 async fn main() -> Result<()> {
-    // Initialize logging
-    tracing_subscriber::registry()
-        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
-        .with(tracing_subscriber::fmt::layer())
-        .init();
-
-    info!(
-        version = env!("CARGO_PKG_VERSION"),
-        pipe = PIPE_NAME,
-        "Starting SQLite daemon"
-    );
-
-
     // Get database directory from args or use default
     let db_dir = std::env::args()
         .nth(1)
@@ -43,6 +36,25 @@ async fn main() -> Result<()> {
             std::env::current_dir()
                 .expect("Failed to get current directory")
         });
+
+    // Errors, panics and unhandled exceptions also go to a small file in the
+    // database folder (faults.rs): the console is usually not kept.
+    faults::start(&db_dir);
+
+    // Initialize logging
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        ))
+        .with(faults::Errors.with_filter(LevelFilter::ERROR))
+        .init();
+
+    info!(
+        version = env!("CARGO_PKG_VERSION"),
+        pipe = PIPE_NAME,
+        "Starting SQLite daemon"
+    );
+
 
     let test_instance = std::env::var("SKYLINEDB_TEST_INSTANCE").ok();
     if let Some(token) = &test_instance { test_endpoint::validate(token, &db_dir)?; }
@@ -63,7 +75,15 @@ async fn main() -> Result<()> {
     let router = Router::new(db_dir);
 
     // Run IPC server with router
-    server::run_server(&pipe_name, router).await?;
+    #[cfg(unix)]
+    let server_result = server::run_server(&pipe_name, router).await;
+    #[cfg(windows)]
+    let server_result = pipes::run_server(&pipe_name, router).await;
+
+    if let Err(e) = server_result {
+        error!(error = %e, "Server error");
+        return Err(e);
+    }
 
     info!("Daemon shutdown complete");
 

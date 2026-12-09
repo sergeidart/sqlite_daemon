@@ -602,6 +602,30 @@ Check daemon logs (stdout) for:
 
 Set `RUST_LOG=debug` for verbose logging.
 
+### Fault log
+
+The daemon writes errors to `skylinedb-daemon-faults.log` in the database directory, even when console logging is off. Panic and Windows unhandled-exception handlers also try to record faults. Windows can terminate a process before either handler runs.
+
+Each line includes UTC time and the process ID. The daemon flushes each entry, limits the message to 2,000 characters, and starts a fresh file when the next entry would take it over 40,000 bytes.
+
+### Windows named-pipe listener
+
+The listener keeps four blocking named-pipe instances open. Each has a dedicated thread and reuses its pipe for successive connections. When the last available instance accepts a client, the pool can grow to **64 simultaneous connections**. Further clients get Windows error 231 (pipe busy) and can retry. An extra instance retires after a connection ends if the pool has gone 60 seconds without growing. An instance already waiting for a client can stay allocated until its next disconnect.
+
+A client has five minutes to send a complete frame or let an outbound write finish. Database execution time is excluded. The watchdog checks blocked I/O at most 30 seconds apart. On shutdown the daemon stops admitting new frames, finishes admitted work, and closes the database workers before it acknowledges the requester. A client that stops reading gets a bounded grace period to collect its final reply.
+
+Earlier stress runs with a new Tokio pipe for every connection ended with Windows heap corruption (`0xC0000374`). The listener now uses synchronous Win32 calls. Each buffer stays on the worker until its I/O returns. The Windows bindings are in `daemon/src/win_pipe.rs` and the pool is in `daemon/src/pipes.rs`.
+
+Run the Windows regression checks against a private test instance:
+
+```powershell
+cargo test --locked -j 4 --workspace --bins --test shutdown -- --test-threads=4
+cargo build --release --locked -j 4 --workspace --bins --example pipe_test
+.\target\release\examples\pipe_test.exe .\target\release\skylinedb-daemon.exe 5000000
+```
+
+The last argument is the **total number of connect/disconnect cycles** across four client threads. Those connections carry no SQL. The harness separately checks successful pings, a client leaving mid-frame, an oversized frame, 64 held connections, retry after capacity frees up, idle timeout, and fault logging. The shutdown tests also check a committed write on disk, rejection of a late write, and process exit when a client leaves its reply unread.
+
 ## Performance
 
 **Latency:**
